@@ -60,6 +60,24 @@ class Project:
             p = p.parent
         return p
 
+    # ---------- time base
+    def unit(self, holder, spt):
+        """Seconds per position unit inside a list or part. After its name comes the
+        time base: 0 = musical (positions in ticks), 1 = linear (positions in seconds)."""
+        if holder is None:
+            return spt
+        i = holder.start + 4 + u32(self.d, holder.start)
+        kind = u32(self.d, i)
+        if kind == 1 and self.f64(i + 4) == 1.0:
+            return 1.0
+        if kind != 0:
+            self.warn["неизвестный тип временной базы (принят музыкальный)"] += 1
+        return spt
+
+    def list_unit(self, node, spt):
+        """The unit of the positions of the events lying directly on a track."""
+        return self.unit(next((c for c in node.ch if c.cls in ("MListNode", "MTrackList")), None), spt)
+
     # ---------- tempo
     def tempo(self):
         bpm, num, den = 120.0, 4, 4
@@ -167,7 +185,7 @@ class Project:
                     return (max(p[0] for p in pts) - min(p[0] for p in pts), shape)
         return (0.0, 0)
 
-    def audio_item(self, e, part, spt):
+    def audio_item(self, e, part, track_unit, spt):
         flags = struct.unpack_from(">H", self.d, e.start)[0]
         start, length, offset = (self.f64(e.start + k) for k in (2, 10, 18))
         clip = self.event_clip(e)
@@ -189,11 +207,12 @@ class Project:
               "fin": fin / rate, "finshape": finshape, "fout": fout / rate, "foutshape": foutshape,
               "name": info["name"]}
         if part is None:
-            it["pos"] = start * spt
+            it["pos"] = start * track_unit
         else:
             pstart, plen, poff = (self.f64(part.start + k) for k in (2, 10, 18))
-            pos = (pstart + start - poff) * spt
-            lo, hi = pstart * spt, (pstart + plen) * spt
+            inner = self.unit(next((c for c in part.ch if c.cls == "MAudioPart"), None), spt)
+            pos = pstart * track_unit + (start - poff) * inner
+            lo, hi = pstart * track_unit, (pstart + plen) * track_unit
             if pos < lo:
                 cut = lo - pos
                 pos, it["off"], it["len"], it["fin"] = lo, it["off"] + cut, it["len"] - cut, 0.0
@@ -267,7 +286,7 @@ class Project:
         return sorted(done, key=lambda i: i["pos"]), stats
 
     # ---------- MIDI
-    def midi_part(self, ev, spt):
+    def midi_part(self, ev, track_unit, spt):
         pstart, plen, poff = (self.f64(ev.start + k) for k in (2, 10, 18))
         part = next((c for c in ev.ch if c.cls == "MMidiPart"), None)
         if part is None:
@@ -292,18 +311,20 @@ class Project:
             else:
                 events.append((pos, kind, data1, data2, 0.0, 0))
                 i += 18
+        inner = self.unit(part, spt) / spt          # part units -> ticks
+        ticks = plen * track_unit / spt
         out = []
         for pos, kind, d1, d2, length, off_vel in events:
-            t = pos - poff
-            if t < -1e-6 or t >= plen:
+            t, length = (pos - poff) * inner, length * inner
+            if t < -1e-6 or t >= ticks:
                 continue
             if kind == 0x90:
                 out.append((t, 1, 0x90, d1 & 127, max(1, d2 & 127)))
-                out.append((min(t + length, plen), 0, 0x80, d1 & 127, off_vel & 127))
+                out.append((min(t + length, ticks), 0, 0x80, d1 & 127, off_vel & 127))
             else:
                 out.append((t, 1, kind, d1 & 127, d2 & 127))
         flags = struct.unpack_from(">H", self.d, ev.start)[0]
-        return {"midi": sorted(out), "pos": pstart * spt, "len": plen * spt, "ticks": plen,
+        return {"midi": sorted(out), "pos": pstart * track_unit, "len": plen * track_unit, "ticks": ticks,
                 "name": self.string(part.start), "mute": bool(flags & 1)}
 
     # ---------- tracks
@@ -358,13 +379,15 @@ class Project:
                 return
             rec["chan"] = self.channel(t)
             mine = [n for n in self.walk(t) if self.owner(n, TRACKS) is t]
+            unit = self.list_unit(t, spt)
+            rec["linear"] = unit == 1.0
             if t.cls == "MAudioTrackEvent":
                 items, count = [], 0
                 for e in mine:
                     if e.cls == "MAudioEvent":
                         part = self.owner(e, ("MAudioPartEvent",) + TRACKS)
                         part = part if part.cls == "MAudioPartEvent" else None
-                        pieces = self.audio_item(e, part, spt)
+                        pieces = self.audio_item(e, part, unit, spt)
                         count += bool(pieces)
                         items += pieces
                 rec["events"] = count
@@ -372,7 +395,7 @@ class Project:
             elif t.cls == "MMidiTrackEvent":
                 for e in mine:
                     if e.cls == "MMidiPartEvent":
-                        p = self.midi_part(e, spt)
+                        p = self.midi_part(e, unit, spt)
                         if p:
                             rec["items"].append(p)
 
@@ -385,7 +408,8 @@ class Project:
         for n in self.nodes:
             if n.cls == "MMarkerEvent" and self.owner(n, ("MMarkerTrackEvent", "PAudioClip")) is not None \
                     and self.owner(n, ("MMarkerTrackEvent", "PAudioClip")).cls == "MMarkerTrackEvent":
-                pos = self.f64(n.start + 2) * spt
+                track = self.owner(n, ("MMarkerTrackEvent",))
+                pos = self.f64(n.start + 2) * self.list_unit(track, spt)
                 if 0 <= pos < 36000:
                     res.append(pos)
         return sorted(res)
@@ -471,6 +495,9 @@ def report(project, out_path, bpm, num, den, rate, tracks):
          "Используется аудиофайлов: %d; не найдено: %d" % (len({i["file"] for i in audio}), len(missing)),
          "Наложения: кроссфейдов сохранено %d, перекрытых участков обрезано %d" % (overlap["crossfade"], overlap["covered"])]
     R += ["  НЕ НАЙДЕН: " + m for m in missing]
+    linear = sum(bool(t.get("linear")) for t in tracks if t["kind"] != "MFolderTrack")
+    if linear:
+        R.append("Дорожек с линейной временной базой (позиции в секундах): %d" % linear)
     if project.warn:
         R.append("Предупреждения:")
         R += ["  %s: %d" % kv for kv in project.warn.items()]

@@ -49,7 +49,7 @@ def predict(proj):
         if t['mute']: continue
         g=t['chan']['vol'] if t['chan'] and t['chan']['vol'] is not None else 1
         for it in t['items']:
-            if it['mute'] or 'file' not in it: continue
+            if it['mute'] or 'file' not in it or not it['path']: continue
             env=envelope(it['path']); a=int(it['pos']*H); o=int(round((it['off']-(it['pos']*H-a)/H)*H)); n=int(it['len']*H)
             for k in range(n):
                 if 0<=o+k<len(env) and a+k<N:
