@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.DS_Store
+*.npr
+*.cpr
+*.wav
+*.rpp
+*report.txt
